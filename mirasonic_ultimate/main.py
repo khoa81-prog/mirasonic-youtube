@@ -909,11 +909,22 @@ def _save_meta():
     try: _J.dump({"yl": _YL, "ar": _ARTIST_NAMES, "th": _YTM_THUMB}, open(_META_F, "w"))
     except Exception: pass
 
+_OPTS_MTIME = 0.0
+_OPTS_CHECK_TS = 0.0
 def _load_addon_opts():
-    global _HDD, _PASS
+    global _HDD, _PASS, _OPTS_MTIME, _OPTS_CHECK_TS
+    now = _TM.time()
+    if _HDD and (now - _OPTS_CHECK_TS) < 5.0:
+        return
+    _OPTS_CHECK_TS = now
     if _OS.path.exists("/data/options.json"):
         try:
-            op = _J.load(open("/data/options.json"))
+            mt = _OS.path.getmtime("/data/options.json")
+            if mt == _OPTS_MTIME and _HDD:
+                return
+            _OPTS_MTIME = mt
+            with open("/data/options.json", "r", encoding="utf-8") as _of:
+                op = _J.load(_of)
             h = (op.get("hdd_server_url") or "").strip().rstrip("/").replace("mira.nhacuakhoa.online", "music.nhacuakhoa.online")
             if h: _HDD = h
             p = (op.get("password") or "").strip()
@@ -1455,6 +1466,17 @@ def _check_auth(qd):
         except Exception: pass
     return (not rp) or (rp == exp)
 
+_HDD_HTTP_CLIENT = None
+def _get_hdd_http_client():
+    global _HDD_HTTP_CLIENT
+    if _HDD_HTTP_CLIENT is None or _HDD_HTTP_CLIENT.is_closed:
+        _HDD_HTTP_CLIENT = httpx.AsyncClient(
+            verify=False,
+            timeout=httpx.Timeout(connect=10.0, read=60.0, write=15.0, pool=10.0),
+            limits=httpx.Limits(max_keepalive_connections=16, max_connections=32, keepalive_expiry=300),
+        )
+    return _HDD_HTTP_CLIENT
+
 @app.middleware("http")
 async def _umw(req, call_next):
     if req.method == "OPTIONS": return _R(status_code=200, headers=_CORS)
@@ -1514,13 +1536,17 @@ async def _umw(req, call_next):
         if ish:
             cq = [x for x in _hdd_q(qi) if x[0] != "f"]
             rh = {"User-Agent":"Resonus", **({"Range":req.headers["range"]} if "range" in req.headers else {})}
-            up = await lp.run_in_executor(_POOL, lambda: _U.urlopen(_U.Request(f"{_HDD}{p}?{_ue(cq)}", headers=rh), timeout=30, context=_CTX))
+            hc = _get_hdd_http_client()
+            up_req = hc.build_request("GET", f"{_HDD}{p}?{_ue(cq)}", headers=rh)
+            up = await hc.send(up_req, stream=True)
             sh = {k.lower():v for k,v in up.headers.items() if k.lower() in ("content-type","content-length","content-range","accept-ranges")}; sh.update(_CORS)
-            def _g():
+            async def _g():
                 try:
-                    while c := up.read(65536): yield c
-                finally: up.close()
-            return _SR(_g(), status_code=up.status, headers=sh)
+                    async for c in up.aiter_bytes(65536):
+                        if c: yield c
+                finally:
+                    await up.aclose()
+            return _SR(_g(), status_code=up.status_code, headers=sh)
         m = _RE.search(r"([A-Za-z0-9_-]{11})$", str(qd.get("id","")))
         if ("/stream" in pl or "/download" in pl) and m:
             vid = m.group(1)
@@ -2673,11 +2699,8 @@ async def _k9_mw(req, call_next):
 
     if "/stream" in pl or "/download" in pl:
         sid = str(qd.get("id") or "").strip()
-        if sid:
-            try:
-                await _A.wait_for(lp.run_in_executor(_ART_POOL, _get_art_bytes, sid), timeout=1.5)
-            except Exception:
-                pass
+        if sid and sid not in _ART_RAM:
+            _ART_POOL.submit(_get_art_bytes, sid)
         if not sid.startswith("hdd_"):
             m = _RE.search(r"([A-Za-z0-9_-]{11})$", sid)
             if m:
@@ -3519,15 +3542,18 @@ def _ens_m4a_256(vid):
                 c1 = [
                     "yt-dlp", "--no-playlist", "--no-warnings", "-q",
                     "--no-check-certificate", "--force-ipv4",
-                    "--socket-timeout", "15", "--retries", "3", "--fragment-retries", "3",
+                    "--concurrent-fragments", "4",
+                    "--socket-timeout", "12", "--retries", "3", "--fragment-retries", "3",
                     "--js-runtimes", "deno", *(["--cookies", _ck_p, "--extractor-args", "youtube:player_client=web_music,web"] if _ck_p else []),
                     "-f", "141/140/bestaudio[ext=m4a]",
                     "-o", "-", f"https://{'music' if _ck_p else 'www'}.youtube.com/watch?v={vid}",
                 ]
                 c2 = [
                     "ffmpeg", "-y", "-loglevel", "error",
+                    "-probesize", "64k", "-analyzeduration", "500000",
                     "-i", "pipe:0", "-vn", "-c:a", "copy",
-                    "-movflags", "+faststart", "-f", "ipod", mp + ".part",
+                    "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                    "-flush_packets", "1", "-f", "ipod", mp,
                 ]
                 ok_rc = False
                 for _mode in ("copy", "aac"):
@@ -3536,7 +3562,7 @@ def _ens_m4a_256(vid):
                         for _x in c1
                     ]
                     _c2 = c2 if _mode == "copy" else (
-                        c2[:c2.index("-c:a")] + ["-ac", "2", "-ar", "44100", "-c:a", "aac", "-b:a", "256k"] + c2[c2.index("-c:a") + 2:]
+                        c2[:c2.index("-c:a")] + ["-threads", "2", "-ac", "2", "-ar", "44100", "-c:a", "aac", "-b:a", "256k"] + c2[c2.index("-c:a") + 2:]
                     )
                     p1 = None
                     p2 = None
@@ -3549,9 +3575,9 @@ def _ens_m4a_256(vid):
                         last_grow = t_start
                         last_sz = 0
                         while p2.poll() is None:
-                            _TM.sleep(0.5)
+                            _TM.sleep(0.1)
                             now = _TM.time()
-                            cur_sz = _OS.path.getsize(mp + ".part") if _OS.path.exists(mp + ".part") else 0
+                            cur_sz = _OS.path.getsize(mp) if _OS.path.exists(mp) else 0
                             if cur_sz > last_sz:
                                 last_sz = cur_sz
                                 last_grow = now
@@ -3568,12 +3594,11 @@ def _ens_m4a_256(vid):
                                 except Exception:
                                     pass
                     ok_rc = (not stalled) and (p2 is not None and p2.returncode == 0)
-                    if ok_rc and _OS.path.exists(mp + ".part") and _OS.path.getsize(mp + ".part") > 65536:
-                        _OS.replace(mp + ".part", mp)
+                    if ok_rc and _OS.path.exists(mp) and _OS.path.getsize(mp) > 65536:
                         break
                     try:
-                        if _OS.path.exists(mp + ".part"):
-                            _OS.remove(mp + ".part")
+                        if _OS.path.exists(mp):
+                            _OS.remove(mp)
                     except Exception:
                         pass
                     if _mode == "copy":
@@ -3701,15 +3726,11 @@ async def _k12_seek_mw(req, call_next):
     f_fmt = "mp3" if is_cast else "ipod"
     f_codec = "libmp3lame" if is_cast else "aac"
 
-    for _ in range(360):
-        if (_OS.path.exists(j["p"]) and _OS.path.getsize(j["p"]) >= 16384) or j["d"]:
+    # Progressive fast-start: stream immediately once 24KB of fragmented M4A/MP3 is ready!
+    for _ in range(500):
+        if (_OS.path.exists(j["p"]) and _OS.path.getsize(j["p"]) >= 24576) or j["d"]:
             break
-        await _A.sleep(0.07)
-
-    if not j["d"]:
-        _wc = _TM.time()
-        while not j["d"] and (_TM.time() - _wc) < 30:
-            await _A.sleep(0.2)
+        await _A.sleep(0.05)
     cur_sz = _OS.path.getsize(j["p"]) if _OS.path.exists(j["p"]) else 0
     if j["d"] and cur_sz < 1024:
         print(f"[STREAM-503] vid={vid} cast={is_cast} fmt={qd.get('format')} ua={req.headers.get('user-agent','')[:40]} sz={cur_sz}", flush=True)
@@ -3789,14 +3810,15 @@ async def _k12_seek_mw(req, call_next):
                 sent += pad
         return _SR(_ffmpeg_seek_stream(seek_sec, content_len), status_code=st_code, media_type=m_type, headers=hdrs)
 
+    unlimited_live = (not j["d"]) and (st_b == 0) and (end_b is None)
     async def _file_stream(start_pos, max_bytes):
         sent = 0
         if _OS.path.exists(j["p"]):
             with open(j["p"], "rb") as f:
                 if start_pos > 0:
                     f.seek(start_pos)
-                while sent < max_bytes:
-                    to_read = min(65536, max_bytes - sent)
+                while unlimited_live or sent < max_bytes:
+                    to_read = 65536 if unlimited_live else min(65536, max_bytes - sent)
                     c = f.read(to_read)
                     if c:
                         yield c
@@ -3804,7 +3826,7 @@ async def _k12_seek_mw(req, call_next):
                     elif j["d"]:
                         break
                     else:
-                        await _A.sleep(0.04)
+                        await _A.sleep(0.03)
 
     return _SR(_file_stream(st_b, content_len), status_code=st_code, media_type=m_type, headers=hdrs)
 
@@ -6446,6 +6468,22 @@ async def _k20_next_art_prefetch_mw(req, call_next):
                     t_pf = _TH.Timer(1.0, lambda lst=nxt_list: _PREFETCH_ART_POOL.submit(_prefetch_cids_quiet, lst))
                     t_pf.daemon = True
                     t_pf.start()
+                    # K33 Turbo: gently pre-warm the 1st upcoming YouTube track audio on disk after 3s
+                    _first_nxt = nxt_list[0]
+                    if _first_nxt and not str(_first_nxt).lower().startswith("hdd"):
+                        _mn = _RE.search(r"([A-Za-z0-9_-]{11})$", str(_first_nxt))
+                        if _mn:
+                            _nvid = _mn.group(1)
+                            def _warm_nxt_aud(v=_nvid):
+                                try:
+                                    _act = sum(1 for _jv in list(_M4A_256_JOBS.values()) if isinstance(_jv, dict) and not _jv.get("d"))
+                                    if _act < 2:
+                                        _ens_m4a_256(v)
+                                except Exception:
+                                    pass
+                            _ta = _TH.Timer(3.0, _warm_nxt_aud)
+                            _ta.daemon = True
+                            _ta.start()
             except Exception:
                 pass
     return await call_next(req)
@@ -7591,7 +7629,7 @@ try:
 except Exception as _pe:
     print(f"[K27_ERR] {_pe}", flush=True)
 
-# --- K28: V1.8.56 FIX CONTENT-LENGTH DROP + SEARCH PRIORITY + TURBO COVER ART ---
+# --- K28: V1.8.57 FIX CONTENT-LENGTH DROP + SEARCH PRIORITY + TURBO COVER ART ---
 import io as _K29IO, hashlib as _K29HL
 from collections import OrderedDict as _K29OD
 from concurrent.futures import ThreadPoolExecutor as _K29TPE
@@ -8919,9 +8957,9 @@ async def _k31_status_page(cleaned: str = "", msg: str = "", err: str = ""):
         )
     u_html = "".join(rows) if rows else '<div class="sm">Chua co user nao nap cookie (tat ca dang chay Anonymous).</div>'
 
-    page = f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mirasonic v1.8.56</title>
+    page = f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mirasonic v1.8.57</title>
 <style>body{{background:#121216;color:#f1f1f4;font-family:system-ui,sans-serif;margin:0;padding:16px}}.wrap{{max-width:540px;margin:0 auto}}h1{{font-size:20px;margin:0 0 4px;color:#ff4d6d}}h2{{font-size:15px;margin:0 0 8px;color:#fff}}.sub{{font-size:13px;color:#9a9aa6;margin-bottom:14px}}.grid{{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}}.card{{background:#1c1c22;border:1px solid #2c2c35;border-radius:12px;padding:12px;margin-bottom:12px}}.lbl{{font-size:12px;color:#9a9aa6}}.val{{font-size:19px;font-weight:700;margin-top:4px}}.sm{{font-size:12px;color:#b8b8c4;margin-top:2px}}.ok{{background:#163826;border:1px solid #28a745;color:#9ef0b8;padding:10px;border-radius:10px;margin-bottom:12px;font-size:13px}}.err{{background:#3b181e;border:1px solid #dc3545;color:#ffadb5;padding:10px;border-radius:10px;margin-bottom:12px;font-size:13px}}.btn{{width:100%;padding:12px;border:none;border-radius:10px;background:#ff4d6d;color:#fff;font-size:14px;font-weight:600;cursor:pointer}}.btn2{{background:#32323d;margin-top:8px}}.sbtn{{padding:6px 10px;border:none;border-radius:8px;background:#2f2f3b;color:#fff;font-size:12px;cursor:pointer}}.urow{{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid #2a2a33}}.bdg{{font-size:11px;padding:2px 6px;border-radius:6px;margin-left:4px}}.bg-g{{background:#194d33;color:#8ef5be}}.bg-b{{background:#183a5c;color:#93c5fd}}.bg-r{{background:#5c1922;color:#fca5a5}}.bg-y{{background:#4a3c12;color:#fde68a}}input,textarea{{width:100%;box-sizing:border-box;background:#121216;color:#fff;border:1px solid #353542;border-radius:8px;padding:9px;margin-bottom:8px;font-size:13px}}</style></head>
-<body><div class="wrap"><h1>Mirasonic Ultimate</h1><div class="sub">v1.8.56 | Uptime: {up_str}</div>{banner}
+<body><div class="wrap"><h1>Mirasonic Ultimate</h1><div class="sub">v1.8.57 | Uptime: {up_str}</div>{banner}
 <div class="grid">
 <div class="card" style="margin:0"><div class="lbl">RAM dang dung</div><div class="val">{ram_mb} MB</div><div class="sm">Dem anh RAM: {len(_K29_FAST_RAM)}</div></div>
 <div class="card" style="margin:0"><div class="lbl">Nhac tam (HDD)</div><div class="val">{aud_b/1048576:.1f} MB</div><div class="sm">{aud_cnt} file (tran 2GB)</div></div>
