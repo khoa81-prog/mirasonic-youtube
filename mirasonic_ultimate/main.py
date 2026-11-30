@@ -9397,3 +9397,262 @@ async def _k35_auto_hdd_cover_mw(req, call_next):
     if img_bytes:
         return _K35Resp(content=img_bytes, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
     return resp
+
+# --- K35: AUTO-FETCH & EMBED MISSING HDD COVER ART ---
+import urllib.request as _k35_ur, urllib.parse as _k35_up, json as _k35_js, subprocess as _k35_sp, shutil as _k35_sh, tempfile as _k35_tf
+from starlette.responses import Response as _K35Resp
+
+_K35_ART_DIR = "/data/k29_hdd_auto_art" if _OS.path.isdir("/data") else "/tmp/k29_hdd_auto_art"
+try:
+    _OS.makedirs(_K35_ART_DIR, exist_ok=True)
+except Exception:
+    pass
+
+def _k35_clean_part(raw: str) -> str:
+    s = (raw or "").strip()
+    s = _RE.sub(r"^\s*\[HDD\]\s*", " ", s, flags=_RE.I)
+    s = _RE.sub(r"\bside\s*[a-d]\d*\s*[-–:]?\s*", " ", s, flags=_RE.I)
+    s = _RE.sub(r"\b(cd|disc|disk|vol|volume)\s*\d+\b", " ", s, flags=_RE.I)
+    s = _RE.sub(r"\b(feat\.?|ft\.?|featuring)\b.*$", " ", s, flags=_RE.I)
+    s = _RE.sub(r"\([^)]*(live|remix|version|single|edit|remaster|flac|ape|wav|hq|hd|vinyl|feat|ft)[^)]*\)", " ", s, flags=_RE.I)
+    s = _RE.sub(r"\[[^\]]*\]", " ", s)
+    s = _RE.sub(r"[,;&•/|]+", " ", s)
+    s = _RE.sub(r"[-_]+", " ", s)
+    return _RE.sub(r"\s+", " ", s).strip()[:70]
+
+def _k35_http_get(url: str, timeout: int = 8) -> bytes:
+    req = _k35_ur.Request(url, headers={"User-Agent": "Mirasonic-AutoArt/1.1"})
+    with _k35_ur.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+def _k35_find_art_url(queries) -> str:
+    for q in queries:
+        if len(q) < 3:
+            continue
+        try:
+            u = "https://itunes.apple.com/search?term=" + _k35_up.quote(q) + "&media=music&limit=1"
+            res = _k35_js.loads(_k35_http_get(u, 6).decode("utf-8", "ignore")).get("results") or []
+            if res:
+                a100 = res[0].get("artworkUrl100") or ""
+                if a100:
+                    return a100.replace("100x100bb", "600x600bb").replace("100x100", "600x600")
+        except Exception:
+            pass
+        try:
+            u = "https://api.deezer.com/search?q=" + _k35_up.quote(q) + "&limit=1"
+            res = _k35_js.loads(_k35_http_get(u, 6).decode("utf-8", "ignore")).get("data") or []
+            if res:
+                alb = res[0].get("album") or {}
+                for k in ("cover_big", "cover_xl", "cover_medium"):
+                    if alb.get(k):
+                        return alb[k]
+        except Exception:
+            pass
+    return ""
+
+def _k35_find_hdd_file(rel_path: str, nav_size: int = 0) -> str:
+    if not _OS.path.isdir("/media"):
+        return ""
+    rp = (rel_path or "").replace("\\", "/").lstrip("/")
+    if rp:
+        for rdir in ("/media", "/media/500GB", "/media/music"):
+            cand = _OS.path.realpath(_OS.path.join(rdir, rp))
+            if cand.startswith("/media/") and _OS.path.isfile(cand):
+                return cand
+    fname = _OS.path.basename(rp) if rp else ""
+    by_size, by_name = [], []
+    for dp, _, fns in _OS.walk("/media"):
+        for f in fns:
+            cand = _OS.path.realpath(_OS.path.join(dp, f))
+            if not cand.startswith("/media/"):
+                continue
+            if rp and cand.replace("\\", "/").endswith("/" + rp):
+                return cand
+            if fname and f == fname:
+                by_name.append(cand)
+            if nav_size > 0:
+                try:
+                    if _OS.path.getsize(cand) == nav_size:
+                        by_size.append(cand)
+                except Exception:
+                    pass
+    if len(by_size) == 1:
+        return by_size[0]
+    if len(by_name) == 1:
+        return by_name[0]
+    return ""
+
+def _k35_embed_to_hdd(rel_path: str, nav_size: int, img_bytes: bytes):
+    target = _k35_find_hdd_file(rel_path, nav_size)
+    if not target:
+        print(f"[K35] Khong tim thay tep trong /media de nhung anh: {rel_path}", flush=True)
+        return
+    ext = _OS.path.splitext(target)[1].lower()
+    ffmpeg_bin = _k35_sh.which("ffmpeg")
+    if ext in (".flac", ".mp3", ".m4a") and ffmpeg_bin:
+        tmp_img = tmp_out = ""
+        try:
+            orig_sz = _OS.path.getsize(target)
+            fd_i, tmp_img = _k35_tf.mkstemp(suffix=".jpg", dir="/tmp")
+            with _OS.fdopen(fd_i, "wb") as f:
+                f.write(img_bytes)
+            tmp_out = target + ".k35tmp" + ext
+            cmd = [ffmpeg_bin, "-y", "-v", "error", "-i", target, "-i", tmp_img,
+                   "-map", "0:a", "-map", "1:0", "-map_metadata", "0", "-c", "copy",
+                   "-disposition:v:0", "attached_pic"]
+            if ext == ".mp3":
+                cmd += ["-id3v2_version", "3"]
+            cmd.append(tmp_out)
+            r = _k35_sp.run(cmd, timeout=30, capture_output=True)
+            if r.returncode == 0 and _OS.path.isfile(tmp_out) and _OS.path.getsize(tmp_out) >= int(orig_sz * 0.9):
+                _OS.replace(tmp_out, target)
+                print(f"[K35] Da nhung anh bia truc tiep vao HDD: {target}", flush=True)
+                _hdd_xml("/rest/startScan.view", [])
+                return
+            else:
+                print(f"[K35] ffmpeg loi ({r.returncode}): {r.stderr.decode('utf-8', 'ignore')[:200]}", flush=True)
+        except Exception as _e:
+            print(f"[K35] Loi nhung anh vao {target}: {_e}", flush=True)
+        finally:
+            for fp in (tmp_img, tmp_out):
+                if fp and _OS.path.exists(fp):
+                    try:
+                        _OS.remove(fp)
+                    except Exception:
+                        pass
+    folder = _OS.path.dirname(target)
+    if folder.rstrip("/") not in ("/media", "/media/500GB", "/media/music"):
+        if not any(_OS.path.exists(_OS.path.join(folder, x)) for x in ("cover.jpg", "folder.jpg", "cover.png", "front.jpg")):
+            try:
+                with open(_OS.path.join(folder, "cover.jpg"), "wb") as f:
+                    f.write(img_bytes)
+                print(f"[K35] Da luu cover.jpg vao thu muc: {folder}", flush=True)
+            except Exception as _e:
+                print(f"[K35] Loi luu cover.jpg: {_e}", flush=True)
+
+def _k35_fetch_and_cache(cid: str):
+    safe_id = _RE.sub(r"[^a-zA-Z0-9._-]", "_", cid)
+    cache_p = _OS.path.join(_K35_ART_DIR, safe_id + ".jpg")
+    neg_p = _OS.path.join(_K35_ART_DIR, safe_id + ".none")
+    if _OS.path.isfile(cache_p):
+        try:
+            return open(cache_p, "rb").read()
+        except Exception:
+            pass
+    if _OS.path.isfile(neg_p):
+        return None
+
+    raw_id = _RE.sub(r"^(hdd\d*_|hdd_)+", "", cid)
+    artist, title, album, rel_path, nav_size = "", "", "", "", 0
+    for ep, tag, cand_id in (
+        ("/rest/getSong.view", "song", raw_id),
+        ("/rest/getSong.view", "song", raw_id[3:] if raw_id.startswith("mf-") else ""),
+        ("/rest/getAlbum.view", "album", raw_id),
+        ("/rest/getAlbum.view", "album", raw_id[3:] if raw_id.startswith("al-") else ""),
+    ):
+        if not cand_id:
+            continue
+        x = _hdd_xml(ep, [("id", cand_id)])
+        if x is not None:
+            el = x.find(f".//{{*}}{tag}")
+            if el is None:
+                el = x.find(f".//{tag}")
+            if el is not None:
+                artist = str(el.attrib.get("artist") or "")
+                title = str(el.attrib.get("title") or el.attrib.get("name") or "")
+                album = str(el.attrib.get("album") or "")
+                rel_path = str(el.attrib.get("path") or "")
+                try:
+                    nav_size = int(el.attrib.get("size") or 0)
+                except Exception:
+                    nav_size = 0
+                if not rel_path and tag == "album":
+                    s_el = el.find(".//{*}song") or el.find(".//song")
+                    if s_el is not None:
+                        rel_path = str(s_el.attrib.get("path") or "")
+                break
+
+    if not title and not album:
+        print(f"[K35] Khong lay duoc metadata tu Navidrome cho cid={cid}", flush=True)
+        return None
+
+    pri_artist = _RE.split(r"[,;&]|\bfeat\.?|\bft\.?|\bfeaturing\b", artist, flags=_RE.I)[0]
+    a = _k35_clean_part(pri_artist)
+    t = _k35_clean_part(title)
+    al = _k35_clean_part(album)
+    queries = []
+    if a and t:
+        queries.append(f"{a} {t}")
+    if a and al and al.lower() != t.lower():
+        queries.append(f"{a} {al}")
+    if t:
+        queries.append(t)
+
+    art_url = _k35_find_art_url(queries)
+    if not art_url:
+        print(f"[K35] Khong tim thay anh online cho: {queries}", flush=True)
+        try:
+            open(neg_p, "wb").write(b"0")
+        except Exception:
+            pass
+        return None
+
+    try:
+        img_bytes = _k35_http_get(art_url, 10)
+        if len(img_bytes) < 1200:
+            return None
+        with open(cache_p, "wb") as f:
+            f.write(img_bytes)
+        print(f"[K35] Da tai anh ({len(img_bytes)}B) cho '{a} - {t}'", flush=True)
+        _k35_embed_to_hdd(rel_path, nav_size, img_bytes)
+        return img_bytes
+    except Exception as _e:
+        print(f"[K35] Loi tai anh {art_url}: {_e}", flush=True)
+        return None
+
+@app.middleware("http")
+async def _k35_auto_hdd_cover_mw(req, call_next):
+    p = _RE.sub(r"/+", "/", req.url.path); pl = p.lower()
+    if not pl.startswith("/rest/") or "/getcoverart" not in pl:
+        return await call_next(req)
+    qi = list(_pq(req.scope.get("query_string", b"").decode("utf-8", "ignore"), keep_blank_values=True))
+    qd = dict(qi)
+    cid = str(qd.get("id") or "").strip()
+    if not cid or cid.lower().startswith("yt"):
+        return await call_next(req)
+
+    safe_id = _RE.sub(r"[^a-zA-Z0-9._-]", "_", cid)
+    cache_p = _OS.path.join(_K35_ART_DIR, safe_id + ".jpg")
+    if _OS.path.isfile(cache_p):
+        try:
+            return _K35Resp(content=open(cache_p, "rb").read(), media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+        except Exception:
+            pass
+
+    resp = await call_next(req)
+    ct = (resp.headers.get("content-type") or "").lower()
+    body = b""
+    async for chunk in resp.body_iterator:
+        body += chunk
+
+    is_valid = resp.status_code == 200 and ct.startswith("image/") and len(body) >= 1500
+    # Phat hien anh mac dinh/don sac cua Navidrome neu kich thuoc nho hoac 1 mau
+    if is_valid and len(body) < 18000:
+        try:
+            from PIL import Image as _K35Im
+            import io as _k35_io
+            im = _K35Im.open(_k35_io.BytesIO(body)).convert("RGB").resize((16, 16))
+            px = list(im.getdata())
+            if len(set(px)) <= 6:
+                is_valid = False
+        except Exception:
+            pass
+
+    if is_valid:
+        return _K35Resp(content=body, status_code=resp.status_code, media_type=ct or "image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+    lp = _A.get_running_loop()
+    img_bytes = await lp.run_in_executor(_REQ_POOL, _k35_fetch_and_cache, cid)
+    if img_bytes:
+        return _K35Resp(content=img_bytes, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+    return _K35Resp(content=body, status_code=resp.status_code, media_type=ct or "application/octet-stream")
