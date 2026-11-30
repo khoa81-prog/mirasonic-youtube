@@ -9110,3 +9110,110 @@ async def _k34_admin_delete_hdd_mw(req, call_next):
     else:
         _E.SubElement(rt, "error", code="0", message=msg)
     return _fmt(rt, js, cb)
+
+# --- K34: ADMIN-ONLY HDD SONG DELETE ---
+@app.middleware("http")
+async def _k34_admin_delete_hdd_mw(req, call_next):
+    p = _RE.sub(r"/+", "/", req.url.path); pl = p.lower()
+    if not pl.startswith("/rest/") or "/deletehddsong" not in pl:
+        return await call_next(req)
+    qi = list(_pq(req.scope.get("query_string", b"").decode("utf-8", "ignore"), keep_blank_values=True))
+    qd = dict(qi); fv = qd.get("f", "").lower()
+    js = fv in ("json", "jsonp") or "application/json" in req.headers.get("accept", "").lower()
+    cb = qd.get("callback") if fv == "jsonp" else None
+    if not _check_auth(qd) or _clean_uname(qd.get("u")) != "admin":
+        rt = _E.Element("subsonic-response", status="failed")
+        _E.SubElement(rt, "error", code="50", message="Chi tai khoan admin moi co quyen xoa nhac tren HDD!")
+        return _fmt(rt, js, cb)
+
+    sid = str(qd.get("id") or "").strip()
+    raw_s = _RE.sub(r"^(hdd\d*_|hdd_)+", "", sid)
+    client_path = str(qd.get("path") or "").strip().lstrip("/")
+    if client_path.startswith("song:"):
+        client_path = ""
+    lp = _A.get_running_loop()
+
+    def _do_delete():
+        if not _OS.path.isdir("/media"):
+            return False, "Thu muc /media chua duoc gan vao Add-on (them map: media:rw trong config.yaml)"
+        nav_path, nav_title, nav_suf, nav_size = "", "", "", 0
+        if raw_s:
+            x = _hdd_xml("/rest/getSong.view", [("id", raw_s)])
+            if x is not None:
+                el = x.find(".//{*}song")
+                if el is None:
+                    el = x.find(".//song")
+                if el is not None:
+                    nav_path = str(el.attrib.get("path") or "").strip().lstrip("/")
+                    nav_title = str(el.attrib.get("title") or "").strip().lower()
+                    nav_suf = str(el.attrib.get("suffix") or "").strip().lower().lstrip(".")
+                    try:
+                        nav_size = int(el.attrib.get("size") or 0)
+                    except Exception:
+                        nav_size = 0
+        rp = nav_path if (nav_path and not nav_path.startswith("song:")) else client_path
+        rp_norm = rp.replace("\\", "/").lstrip("/")
+        fname = _OS.path.basename(rp_norm) if rp_norm else ""
+
+        target = None
+        if rp_norm:
+            for root_c in ("/media", "/media/500GB", "/media/music"):
+                cand = _OS.path.realpath(_OS.path.join(root_c, rp_norm))
+                if cand.startswith("/media/") and _OS.path.isfile(cand):
+                    target = cand
+                    break
+
+        if not target:
+            by_size, by_name = [], []
+            for dp, _, fns in _OS.walk("/media"):
+                for f in fns:
+                    cand = _OS.path.realpath(_OS.path.join(dp, f))
+                    if not cand.startswith("/media/"):
+                        continue
+                    c_norm = cand.replace("\\", "/")
+                    if rp_norm and c_norm.endswith("/" + rp_norm):
+                        target = cand
+                        break
+                    fl = f.lower()
+                    if fname and f == fname:
+                        by_name.append(cand)
+                    if nav_size > 0 and (not nav_suf or fl.endswith("." + nav_suf)):
+                        try:
+                            if _OS.path.getsize(cand) == nav_size:
+                                by_size.append(cand)
+                        except Exception:
+                            pass
+                if target:
+                    break
+            if not target:
+                if len(by_size) == 1:
+                    target = by_size[0]
+                elif by_size and nav_title:
+                    m = [c for c in by_size if nav_title[:16] in _OS.path.basename(c).lower()]
+                    if len(m) == 1:
+                        target = m[0]
+                elif len(by_name) == 1:
+                    target = by_name[0]
+
+        if not target:
+            top = ", ".join(_OS.listdir("/media")[:6]) or "TRONG"
+            return False, f"Khong tim thay tep ({fname or nav_title or raw_s}) trong /media [{top}]"
+
+        _OS.remove(target)
+        if raw_s:
+            _H_IDX[:] = [x for x in _H_IDX if _RE.sub(r"^(hdd\d*_|hdd_)+", "", str(x[1].get("id", ""))) != raw_s]
+            _FULL_HDD_SONGS[:] = [x for x in _FULL_HDD_SONGS if _RE.sub(r"^(hdd\d*_|hdd_)+", "", str(x.get("id", ""))) != raw_s]
+        _hdd_xml("/rest/startScan.view", [])
+        return True, f"Da xoa vinh vien: {_OS.path.basename(target)}"
+
+    try:
+        ok, msg = await lp.run_in_executor(_REQ_POOL, _do_delete)
+    except Exception as _e:
+        ok, msg = False, f"Loi xoa file: {_e}"
+
+    rt = _E.Element("subsonic-response", status="ok" if ok else "failed")
+    if ok:
+        rt.attrib["message"] = msg
+    else:
+        _E.SubElement(rt, "error", code="0", message=msg)
+    return _fmt(rt, js, cb)
