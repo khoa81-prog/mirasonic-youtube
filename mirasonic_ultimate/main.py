@@ -9217,3 +9217,183 @@ async def _k34_admin_delete_hdd_mw(req, call_next):
     else:
         _E.SubElement(rt, "error", code="0", message=msg)
     return _fmt(rt, js, cb)
+
+# --- K35: AUTO-FETCH & SAVE MISSING HDD COVER ART ---
+import urllib.request as _k35_ur, urllib.parse as _k35_up, json as _k35_js
+from starlette.responses import Response as _K35Resp
+
+_K35_ART_DIR = "/data/k29_hdd_auto_art" if _OS.path.isdir("/data") else "/tmp/k29_hdd_auto_art"
+try:
+    _OS.makedirs(_K35_ART_DIR, exist_ok=True)
+except Exception:
+    pass
+
+def _k35_clean_part(raw: str) -> str:
+    s = (raw or "").strip()
+    s = _RE.sub(r"^\s*\[HDD\]\s*", " ", s, flags=_RE.I)
+    s = _RE.sub(r"\bside\s*[a-d]\d*\s*[-–:]?\s*", " ", s, flags=_RE.I)
+    s = _RE.sub(r"\b(cd|disc|disk|vol|volume)\s*\d+\b", " ", s, flags=_RE.I)
+    s = _RE.sub(r"\b(feat\.?|ft\.?|featuring)\b.*$", " ", s, flags=_RE.I)
+    s = _RE.sub(r"\([^)]*(live|remix|version|single|edit|remaster|flac|ape|wav|hq|hd|vinyl|feat|ft)[^)]*\)", " ", s, flags=_RE.I)
+    s = _RE.sub(r"\[[^\]]*\]", " ", s)
+    s = _RE.sub(r"[,;&•/|]+", " ", s)
+    s = _RE.sub(r"[-_]+", " ", s)
+    return _RE.sub(r"\s+", " ", s).strip()[:70]
+
+def _k35_http_get(url: str, timeout: int = 8) -> bytes:
+    req = _k35_ur.Request(url, headers={"User-Agent": "Mirasonic-AutoArt/1.0"})
+    with _k35_ur.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+def _k35_find_art_url(queries) -> str:
+    for q in queries:
+        if len(q) < 3:
+            continue
+        try:
+            u = "https://itunes.apple.com/search?term=" + _k35_up.quote(q) + "&media=music&limit=1"
+            res = _k35_js.loads(_k35_http_get(u, 6).decode("utf-8", "ignore")).get("results") or []
+            if res:
+                a100 = res[0].get("artworkUrl100") or ""
+                if a100:
+                    return a100.replace("100x100bb", "600x600bb").replace("100x100", "600x600")
+        except Exception:
+            pass
+        try:
+            u = "https://api.deezer.com/search?q=" + _k35_up.quote(q) + "&limit=1"
+            res = _k35_js.loads(_k35_http_get(u, 6).decode("utf-8", "ignore")).get("data") or []
+            if res:
+                alb = res[0].get("album") or {}
+                for k in ("cover_big", "cover_xl", "cover_medium"):
+                    if alb.get(k):
+                        return alb[k]
+        except Exception:
+            pass
+    return ""
+
+def _k35_save_to_hdd_folder(rel_path: str, img_bytes: bytes):
+    if not rel_path or not _OS.path.isdir("/media"):
+        return
+    rp = rel_path.replace("\\", "/").lstrip("/")
+    target_file = None
+    for rdir in ("/media", "/media/500GB", "/media/music"):
+        cand = _OS.path.realpath(_OS.path.join(rdir, rp))
+        if cand.startswith("/media/") and _OS.path.isfile(cand):
+            target_file = cand
+            break
+    if not target_file:
+        return
+    folder = _OS.path.dirname(target_file)
+    # Chỉ lưu cover.jpg nếu nằm trong thư mục album con (không ghi ra thư mục gốc /media hay /media/500GB)
+    if folder.rstrip("/") in ("/media", "/media/500GB", "/media/music"):
+        return
+    for existing in ("cover.jpg", "folder.jpg", "cover.png", "front.jpg", "Cover.jpg", "Folder.jpg"):
+        if _OS.path.exists(_OS.path.join(folder, existing)):
+            return
+    try:
+        with open(_OS.path.join(folder, "cover.jpg"), "wb") as f:
+            f.write(img_bytes)
+    except Exception:
+        pass
+
+def _k35_fetch_and_cache(cid: str):
+    safe_id = _RE.sub(r"[^a-zA-Z0-9._-]", "_", cid)
+    cache_p = _OS.path.join(_K35_ART_DIR, safe_id + ".jpg")
+    neg_p = _OS.path.join(_K35_ART_DIR, safe_id + ".none")
+    if _OS.path.isfile(cache_p):
+        try:
+            return open(cache_p, "rb").read()
+        except Exception:
+            pass
+    if _OS.path.isfile(neg_p):
+        return None
+
+    raw_id = _RE.sub(r"^(hdd\d*_|hdd_)+", "", cid)
+    artist, title, album, rel_path = "", "", "", ""
+    for ep, tag, cand_id in (
+        ("/rest/getSong.view", "song", raw_id),
+        ("/rest/getSong.view", "song", raw_id[3:] if raw_id.startswith("mf-") else ""),
+        ("/rest/getAlbum.view", "album", raw_id),
+        ("/rest/getAlbum.view", "album", raw_id[3:] if raw_id.startswith("al-") else ""),
+    ):
+        if not cand_id:
+            continue
+        x = _hdd_xml(ep, [("id", cand_id)])
+        if x is not None:
+            el = x.find(f".//{{*}}{tag}")
+            if el is None:
+                el = x.find(f".//{tag}")
+            if el is not None:
+                artist = str(el.attrib.get("artist") or "")
+                title = str(el.attrib.get("title") or el.attrib.get("name") or "")
+                album = str(el.attrib.get("album") or "")
+                rel_path = str(el.attrib.get("path") or "")
+                if not rel_path and tag == "album":
+                    s_el = el.find(".//{*}song") or el.find(".//song")
+                    if s_el is not None:
+                        rel_path = str(s_el.attrib.get("path") or "")
+                break
+
+    if not title and not album:
+        return None
+
+    pri_artist = _RE.split(r"[,;&]|\bfeat\.?|\bft\.?|\bfeaturing\b", artist, flags=_RE.I)[0]
+    a = _k35_clean_part(pri_artist)
+    t = _k35_clean_part(title)
+    al = _k35_clean_part(album)
+    queries = []
+    if a and t:
+        queries.append(f"{a} {t}")
+    if a and al and al.lower() != t.lower():
+        queries.append(f"{a} {al}")
+    if t:
+        queries.append(t)
+
+    art_url = _k35_find_art_url(queries)
+    if not art_url:
+        try:
+            open(neg_p, "wb").write(b"0")
+        except Exception:
+            pass
+        return None
+
+    try:
+        img_bytes = _k35_http_get(art_url, 10)
+        if len(img_bytes) < 1200:
+            return None
+        with open(cache_p, "wb") as f:
+            f.write(img_bytes)
+        _k35_save_to_hdd_folder(rel_path, img_bytes)
+        return img_bytes
+    except Exception:
+        return None
+
+@app.middleware("http")
+async def _k35_auto_hdd_cover_mw(req, call_next):
+    p = _RE.sub(r"/+", "/", req.url.path); pl = p.lower()
+    if not pl.startswith("/rest/") or "/getcoverart" not in pl:
+        return await call_next(req)
+    qi = list(_pq(req.scope.get("query_string", b"").decode("utf-8", "ignore"), keep_blank_values=True))
+    qd = dict(qi)
+    cid = str(qd.get("id") or "").strip()
+    if not cid or cid.lower().startswith("yt"):
+        return await call_next(req)
+
+    safe_id = _RE.sub(r"[^a-zA-Z0-9._-]", "_", cid)
+    cache_p = _OS.path.join(_K35_ART_DIR, safe_id + ".jpg")
+    if _OS.path.isfile(cache_p):
+        try:
+            return _K35Resp(content=open(cache_p, "rb").read(), media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+        except Exception:
+            pass
+
+    resp = await call_next(req)
+    ct = (resp.headers.get("content-type") or "").lower()
+    cl_hdr = resp.headers.get("content-length")
+    if resp.status_code == 200 and ct.startswith("image/") and (not cl_hdr or int(cl_hdr) >= 1200):
+        return resp
+
+    lp = _A.get_running_loop()
+    img_bytes = await lp.run_in_executor(_REQ_POOL, _k35_fetch_and_cache, cid)
+    if img_bytes:
+        return _K35Resp(content=img_bytes, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+    return resp
