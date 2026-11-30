@@ -9039,3 +9039,74 @@ except Exception:
     pass
 
 _TH.Thread(target=_k31_gc_loop, daemon=True).start()
+
+# --- K34: ADMIN-ONLY HDD SONG DELETE ---
+@app.middleware("http")
+async def _k34_admin_delete_hdd_mw(req, call_next):
+    p = _RE.sub(r"/+", "/", req.url.path); pl = p.lower()
+    if not pl.startswith("/rest/") or "/deletehddsong" not in pl:
+        return await call_next(req)
+    qi = list(_pq(req.scope.get("query_string", b"").decode("utf-8", "ignore"), keep_blank_values=True))
+    qd = dict(qi); fv = qd.get("f", "").lower()
+    js = fv in ("json", "jsonp") or "application/json" in req.headers.get("accept", "").lower()
+    cb = qd.get("callback") if fv == "jsonp" else None
+    if not _check_auth(qd) or _clean_uname(qd.get("u")) != "admin":
+        rt = _E.Element("subsonic-response", status="failed")
+        _E.SubElement(rt, "error", code="50", message="Chi tai khoan admin moi co quyen xoa nhac tren HDD!")
+        return _fmt(rt, js, cb)
+
+    sid = str(qd.get("id") or "").strip()
+    rel_path = str(qd.get("path") or "").strip().lstrip("/")
+    lp = _A.get_running_loop()
+
+    if not rel_path and sid:
+        meta = await lp.run_in_executor(_REQ_POOL, _fetch_single_hdd_meta, sid)
+        if meta:
+            rel_path = str(meta.get("path") or "").strip().lstrip("/")
+
+    def _do_delete(rp):
+        if not rp:
+            return False, "Khong xac dinh duoc duong dan tep tren HDD"
+        roots = ["/media/500GB", "/media/music", "/media"]
+        target = None
+        for rdir in roots:
+            if not _OS.path.isdir(rdir):
+                continue
+            cand = _OS.path.realpath(_OS.path.join(rdir, rp))
+            if cand.startswith("/media/") and _OS.path.isfile(cand):
+                target = cand
+                break
+        if not target:
+            fname = _OS.path.basename(rp)
+            for rdir in roots:
+                if not _OS.path.isdir(rdir):
+                    continue
+                for dp, _, fns in _OS.walk(rdir):
+                    if fname in fns:
+                        cand = _OS.path.realpath(_OS.path.join(dp, fname))
+                        if cand.startswith("/media/") and cand.endswith(rp.replace("\\", "/")):
+                            target = cand
+                            break
+                if target:
+                    break
+        if not target:
+            return False, f"Khong tim thay tep trong /media: {rp}"
+        _OS.remove(target)
+        raw_s = _RE.sub(r"^(hdd\d*_|hdd_)+", "", sid)
+        if raw_s:
+            _H_IDX[:] = [x for x in _H_IDX if _RE.sub(r"^(hdd\d*_|hdd_)+", "", str(x[1].get("id", ""))) != raw_s]
+            _FULL_HDD_SONGS[:] = [x for x in _FULL_HDD_SONGS if _RE.sub(r"^(hdd\d*_|hdd_)+", "", str(x.get("id", ""))) != raw_s]
+        _hdd_xml("/rest/startScan.view", [])
+        return True, f"Da xoa vinh vien: {_OS.path.basename(target)}"
+
+    try:
+        ok, msg = await lp.run_in_executor(_REQ_POOL, _do_delete, rel_path)
+    except Exception as _e:
+        ok, msg = False, f"Loi xoa file (kiem tra quyen media:rw trong config.yaml): {_e}"
+
+    rt = _E.Element("subsonic-response", status="ok" if ok else "failed")
+    if ok:
+        rt.attrib["message"] = msg
+    else:
+        _E.SubElement(rt, "error", code="0", message=msg)
+    return _fmt(rt, js, cb)
