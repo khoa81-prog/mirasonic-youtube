@@ -7650,7 +7650,7 @@ _K28_XML_STRIP_RE = _RE.compile(rb'((?:title|name|album)=")\s*\[(?:HDD|YTM|YT)\]
 _K28_JSONP_STRIP_RE = _RE.compile(rb'("(?:title|name|album)"\s*:\s*")\s*\[(?:HDD|YTM|YT)\]\s*', _RE.I)
 
 _K29_MAP_FILE = "/data/k29_src_map.json" if _OS.path.isdir("/data") else "/tmp/k29_src_map.json"
-_K29_DISK_DIR = "/data/k29_art_v34" if _OS.path.isdir("/data") else "/tmp/k29_art_v34"
+_K29_DISK_DIR = "/data/k29_art_v35" if _OS.path.isdir("/data") else "/tmp/k29_art_v35"
 try:
     _OS.makedirs(_K29_DISK_DIR, exist_ok=True)
 except Exception:
@@ -8014,7 +8014,7 @@ def _k29_process_cover(img_bytes, kind, bucket):
         if max(w, h) > bucket:
             im.thumbnail((bucket, bucket), _K29_LANCZOS)
             w, h = im.size
-        if kind and min(w, h) >= 48:
+        if False and kind and min(w, h) >= 48:
             im = im.convert("RGBA")
             sz = max(16, int(min(w, h) * 0.15))
             pad = max(5, int(min(w, h) * 0.035))
@@ -8930,7 +8930,7 @@ app.add_middleware(_K28ASGIMiddleware)
 async def _k31_status_page(cleaned: str = "", msg: str = "", err: str = ""):
     ram_mb = _k31_ram_mb()
     aud_cnt, aud_b = _k31_dir_stats(globals().get("_AUD_DIR"))
-    art_cnt, art_b = _k31_dir_stats(globals().get("_K29_ART_DIR") or "/data/k29_art_v34")
+    art_cnt, art_b = _k31_dir_stats(globals().get("_K29_ART_DIR") or "/data/k29_art_v35")
     up_s = int(_K30T.time() - _K31_START_TS)
     up_str = f"{up_s // 86400}d {(up_s % 86400) // 3600}h {(up_s % 3600) // 60}m"
     act_jobs = sum(1 for jn in ("_M4A_256_JOBS", "_MP3_JOBS") for v in (globals().get(jn) or {}).values() if isinstance(v, dict) and not v.get("d"))
@@ -9029,7 +9029,7 @@ async def _k32_cookie_sync_ep(req: _K32RQ):
 try:
     _k32_rst = "/data/.k32_art_reset_1845"
     if not _OS.path.exists(_k32_rst):
-        _k32_ad = globals().get("_K29_ART_DIR") or "/data/k29_art_v34"
+        _k32_ad = globals().get("_K29_ART_DIR") or "/data/k29_art_v35"
         if _OS.path.isdir(_k32_ad):
             for _fn in _OS.listdir(_k32_ad):
                 try: _OS.remove(_OS.path.join(_k32_ad, _fn))
