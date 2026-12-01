@@ -9656,3 +9656,52 @@ async def _k35_auto_hdd_cover_mw(req, call_next):
     if img_bytes:
         return _K35Resp(content=img_bytes, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
     return _K35Resp(content=body, status_code=resp.status_code, media_type=ct or "application/octet-stream")
+
+# --- K36: PER-USER SETTINGS CLOUD SYNC ---
+_K36_DIR = "/data/k36_user_prefs" if _OS.path.isdir("/data") else "/tmp/k36_user_prefs"
+try:
+    _OS.makedirs(_K36_DIR, exist_ok=True)
+except Exception:
+    pass
+
+@app.middleware("http")
+async def _k36_user_prefs_mw(req, call_next):
+    p = _RE.sub(r"/+", "/", req.url.path); pl = p.lower()
+    if not pl.startswith("/rest/") or ("/saveuserprefs" not in pl and "/getuserprefs" not in pl):
+        return await call_next(req)
+    qi = list(_pq(req.scope.get("query_string", b"").decode("utf-8", "ignore"), keep_blank_values=True))
+    qd = dict(qi); fv = qd.get("f", "").lower()
+    js = fv in ("json", "jsonp") or "application/json" in req.headers.get("accept", "").lower()
+    cb = qd.get("callback") if fv == "jsonp" else None
+    if not _check_auth(qd):
+        rt = _E.Element("subsonic-response", status="failed")
+        _E.SubElement(rt, "error", code="40", message="Sai tai khoan hoac mat khau!")
+        return _fmt(rt, js, cb)
+    uname = _RE.sub(r"[^a-zA-Z0-9._-]", "_", _clean_uname(qd.get("u")) or "default")
+    fpath = _OS.path.join(_K36_DIR, f"{uname}.json")
+    if "/saveuserprefs" in pl:
+        raw_data = str(qd.get("data") or "").strip()
+        if not raw_data:
+            body_b = await req.body()
+            body_s = body_b.decode("utf-8", "ignore")
+            if body_s.startswith("{"):
+                raw_data = body_s
+            else:
+                form_d = dict(_pq(body_s, keep_blank_values=True))
+                raw_data = str(form_d.get("data") or "").strip()
+        if not raw_data.startswith("{") or len(raw_data) > 65536:
+            rt = _E.Element("subsonic-response", status="failed")
+            _E.SubElement(rt, "error", code="10", message="Du lieu cau hinh khong hop le!")
+            return _fmt(rt, js, cb)
+        with open(fpath, "w", encoding="utf-8") as f:
+            f.write(raw_data)
+        rt = _E.Element("subsonic-response", status="ok")
+        return _fmt(rt, js, cb)
+    else:
+        rt = _E.Element("subsonic-response", status="ok")
+        if _OS.path.isfile(fpath):
+            try:
+                rt.attrib["data"] = open(fpath, "r", encoding="utf-8").read()
+            except Exception:
+                pass
+        return _fmt(rt, js, cb)
